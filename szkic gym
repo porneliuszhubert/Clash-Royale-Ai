@@ -1,0 +1,119 @@
+import gym
+from gym import spaces
+import numpy as np
+from PIL import Image
+import io
+import adbutils
+import cv2
+import time
+
+class ClashEnv(gym.Env):
+    """
+    Prosty Gym env kontrolujący Clash Royale przez ADB.
+    Obserwacja: obraz RGB (H,W,3) z emulatora, zeskalowany.
+    Akcja: dyskretny - tap w jednej z N pozycji + opcjonalne spec. akcje.
+    """
+    metadata = {'render.modes': ['human']}
+
+    def __init__(self,
+                 adb_serial=None,
+                 img_size=(128, 224),
+                 action_regions=None,
+                 battle_restart_coords=(100,100)):
+        super().__init__()
+        self.img_size = img_size  # (H, W)
+        self.adb_serial = adb_serial
+        self.device = adbutils.adb.device(serial=adb_serial) if adb_serial else adbutils.adb.device()
+        # zdefiniuj domyślne akcje = 9 regionów do tapnięcia na polu bitwy
+        if action_regions is None:
+            h, w = img_size
+            self.action_regions = [(int(w*(x/3 + 1/6)), int(h*(y/3 + 1/6))) for y in range(3) for x in range(3)]
+        else:
+            self.action_regions = action_regions
+        self.n_actions = len(self.action_regions) + 1  # +1 = "pass"/nic
+        # Observation space: scaled image 0..255
+        H, W = img_size
+        self.observation_space = spaces.Box(low=0, high=255, shape=(H, W, 3), dtype=np.uint8)
+        # Action space: discrete
+        self.action_space = spaces.Discrete(self.n_actions)
+        self.battle_restart_coords = battle_restart_coords
+        self.current_step = 0
+        self.max_steps = 300  # np. ograniczenie długości epizodu
+
+    def _adb_screenshot(self):
+        # Pobierz ekran przez adb screencap
+        raw = self.device.screencap()
+        img = Image.open(io.BytesIO(raw))
+        return img
+
+    def _preprocess(self, pil_img):
+        # Przytnij/brzmi w zależności od układu emulatora, skaluj
+        img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGBA2RGB) if pil_img.mode == 'RGBA' else np.array(pil_img)
+        img = cv2.resize(img, (self.img_size[1], self.img_size[0]))
+        return img.astype(np.uint8)
+
+    def step(self, action):
+        self.current_step += 1
+        done = False
+        info = {}
+        reward = 0.0
+
+        if action < len(self.action_regions):
+            x_rel, y_rel = self.action_regions[action]
+            # trzeba przeskalować koordynaty do aktualnego rozmiaru ekranu emulatora
+            # tu zakładamy action_regions są w skali już z img_size (prosty wariant):
+            self._tap_screen_scaled(x_rel, y_rel)
+            time.sleep(0.3)  # krótka pauza po tapie
+        else:
+            # "pass" - nic nie robimy
+            time.sleep(0.2)
+
+        obs = self._get_obs()
+        # Prosty reward: zmiana obrazu na korzyść (TU: placeholder)
+        # Prawdziwe nagrody: analiza stanu bitwy - HP wież, liczba jednostek, wynik bitwy.
+        reward = self._heuristic_reward(obs)
+
+        if self.current_step >= self.max_steps:
+            done = True
+
+        return obs, float(reward), done, info
+
+    def reset(self):
+        # Zakładamy, że gramy od nowa — restart bitwy przez tap w określonego miejsca
+        self.current_step = 0
+        # Tapnij 'battle' lub 'play' - współrzędne podane w konstruktorze
+        bx, by = self.battle_restart_coords
+        self._tap_screen_scaled(bx, by)
+        # poczekaj na załadowanie bitwy
+        time.sleep(5)
+        return self._get_obs()
+
+    def render(self, mode='human'):
+        img = self._get_obs()
+        cv2.imshow("ClashEnv", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+        cv2.waitKey(1)
+
+    def close(self):
+        try:
+            cv2.destroyAllWindows()
+        except:
+            pass
+
+    def _get_obs(self):
+        pil = self._adb_screenshot()
+        return self._preprocess(pil)
+
+    def _tap_screen_scaled(self, x, y):
+        # Jeśli action_regions były w skali przyciętego obrazu, trzeba mapować do rzeczywistego rozmiaru urządzenia
+        # Prosty wariant: pobieramy rozdzielczość urządzenia i skalujemy
+        w, h = self.device.display_info()['width'], self.device.display_info()['height']
+        # img_size -> device size mapping:
+        sx = int(x * (w / self.img_size[1]))
+        sy = int(y * (h / self.img_size[0]))
+        self.device.shell(f'input tap {sx} {sy}')
+
+    def _heuristic_reward(self, obs):
+        # PRZYKŁADOWY: prosty reward oparty na zmianie piksela w regionie wież.
+        # W praktyce: użyj OCR/segmentacji żeby czytać HP wież albo rozpoznawać koniec bitwy.
+        # Tu zwracamy 0.0 (placeholder) — dokładne kształtowanie nagrody jest kluczowe.
+        return 0.0
